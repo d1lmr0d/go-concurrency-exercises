@@ -10,7 +10,10 @@ package main
 
 import (
 	"container/list"
+	"sync"
 	"testing"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // CacheSize determines how big the cache can grow
@@ -22,15 +25,17 @@ type KeyStoreCacheLoader interface {
 	Load(string) string
 }
 
-type page struct {
+type Page struct {
 	Key   string
 	Value string
 }
 
 // KeyStoreCache is a LRU cache for string key-value pairs
 type KeyStoreCache struct {
+	mu    sync.Mutex
 	cache map[string]*list.Element
 	pages list.List
+	group singleflight.Group
 	load  func(string) string
 }
 
@@ -42,25 +47,46 @@ func New(load KeyStoreCacheLoader) *KeyStoreCache {
 	}
 }
 
-// Get gets the key from cache, loads it from the source if needed
-func (k *KeyStoreCache) Get(key string) string {
+func (k *KeyStoreCache) get(key string) *Page {
 	if e, ok := k.cache[key]; ok {
 		k.pages.MoveToFront(e)
-		return e.Value.(page).Value
+		return e.Value.(*Page)
 	}
-	// Miss - load from database and save it in cache
-	p := page{key, k.load(key)}
-	// if cache is full remove the least used item
-	if len(k.cache) >= CacheSize {
-		end := k.pages.Back()
-		// remove from map
-		delete(k.cache, end.Value.(page).Key)
-		// remove from list
-		k.pages.Remove(end)
-	}
-	k.pages.PushFront(p)
-	k.cache[key] = k.pages.Front()
-	return p.Value
+	return nil
+}
+
+// Get gets the key from cache, loads it from the source if needed
+func (k *KeyStoreCache) Get(key string) string {
+	val, _, _ := k.group.Do(key, func() (any, error) {
+		k.mu.Lock()
+		if pg := k.get(key); pg != nil {
+			k.mu.Unlock()
+			return pg.Value, nil
+		}
+		k.mu.Unlock()
+
+		p := &Page{key, k.load(key)}
+
+		k.mu.Lock()
+		defer k.mu.Unlock()
+
+		if pg := k.get(key); pg != nil {
+			return pg.Value, nil
+		}
+
+		if len(k.cache) >= CacheSize {
+			end := k.pages.Back()
+			delete(k.cache, end.Value.(*Page).Key)
+			k.pages.Remove(end)
+		}
+
+		k.pages.PushFront(p)
+		k.cache[key] = k.pages.Front()
+
+		return p.Value, nil
+	})
+
+	return val.(string)
 }
 
 // Loader implements KeyStoreLoader
